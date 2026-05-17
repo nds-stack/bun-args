@@ -26,9 +26,14 @@ export class BunArgsError extends Error {
 
 function coerce(value: string, type?: "string" | "number" | "boolean"): unknown {
   switch (type) {
-    case "boolean":
-      return value === "true" || value === "1" || value === "" ? true : value === "false" || value === "0" ? false : true;
+    case "boolean": {
+      const v = value.toLowerCase();
+      if (v === "true" || v === "1" || v === "") return true;
+      if (v === "false" || v === "0") return false;
+      throw new BunArgsError(`Expected a boolean, got "${value}"`);
+    }
     case "number": {
+      if (value === "") throw new BunArgsError(`Expected a number, got ""`);
       const n = Number(value);
       if (!Number.isFinite(n)) throw new BunArgsError(`Expected a number, got "${value}"`);
       return n;
@@ -37,19 +42,15 @@ function coerce(value: string, type?: "string" | "number" | "boolean"): unknown 
   }
 }
 
-function findKey(def: ArgDefinition, name: string): string | null {
-  if (def[name]) return name;
-  for (const [key, opt] of Object.entries(def)) {
-    if (opt.alias === name) return key;
-  }
-  return null;
-}
-
 export function parseArgs<T extends ArgDefinition>(def: T, argv = Bun.argv.slice(2)): ArgResult<T> {
   const result: Record<string, unknown> = { _: [] };
   const errors: string[] = [];
 
+  const keyMap = new Map<string, string>();
   for (const [key, opt] of Object.entries(def)) {
+    if (key === "_") continue;
+    keyMap.set(key, key);
+    if (opt.alias) keyMap.set(opt.alias, key);
     if (opt.default !== undefined) result[key] = opt.default;
   }
 
@@ -57,10 +58,21 @@ export function parseArgs<T extends ArgDefinition>(def: T, argv = Bun.argv.slice
   while (i < argv.length) {
     const arg = argv[i]!;
 
+    if (arg === "--") {
+      // End-of-options marker — rest are positionals
+      i++;
+      for (; i < argv.length; i++) {
+        (result._ as string[]).push(argv[i]!);
+      }
+      break;
+    }
+
+    const isNegativeNum = /^-\d+(\.\d+)?$/.test(arg);
+
     if (arg.startsWith("--")) {
       const eqIdx = arg.indexOf("=");
       const name = eqIdx >= 0 ? arg.slice(2, eqIdx) : arg.slice(2);
-      const key = findKey(def, name);
+      const key = keyMap.get(name);
 
       if (key) {
         const opt = def[key]!;
@@ -68,40 +80,113 @@ export function parseArgs<T extends ArgDefinition>(def: T, argv = Bun.argv.slice
         if (eqIdx >= 0) {
           value = arg.slice(eqIdx + 1);
         } else if (opt.type === "boolean") {
-          value = "true";
+          if (i + 1 < argv.length && /^(true|false|0|1)$/i.test(argv[i + 1]!)) {
+            i++;
+            value = argv[i]!;
+          } else {
+            value = "true";
+          }
         } else {
+          if (i + 1 < argv.length && !/^-\d+(\.\d+)?$/.test(argv[i + 1]!) && argv[i + 1]!.startsWith("-")) {
+            errors.push(`Missing value for --${name}`);
+            continue;
+          }
           i++;
-          value = argv[i] ?? "";
+          if (i >= argv.length) {
+            errors.push(`Missing value for --${name}`);
+            continue;
+          }
+          value = argv[i]!;
         }
         result[key] = coerce(value, opt.type);
       }
-    } else if (arg.startsWith("-") && arg.length === 2) {
+    } else if (arg.startsWith("-") && arg.length === 2 && !isNegativeNum) {
       // Single short flag: -v
-      const key = findKey(def, arg[1]!);
+      const key = keyMap.get(arg[1]!);
       if (key) {
         const opt = def[key]!;
         if (opt.type === "boolean") {
-          result[key] = true;
+          if (i + 1 < argv.length && /^(true|false|0|1)$/i.test(argv[i + 1]!)) {
+            i++;
+            result[key] = coerce(argv[i]!, opt.type);
+          } else {
+            result[key] = true;
+          }
         } else {
           i++;
-          result[key] = coerce(argv[i] ?? "", opt.type);
+          if (i >= argv.length) {
+            errors.push(`Missing value for -${arg[1]}`);
+            continue;
+          }
+          result[key] = coerce(argv[i]!, opt.type);
         }
+      } else {
+        errors.push(`Unknown flag: -${arg[1]}`);
       }
-    } else if (arg.startsWith("-") && arg.length > 2) {
+    } else if (arg.startsWith("-") && arg.length > 2 && !isNegativeNum) {
       // Grouped short flags: -abc or -p8080
       // Try parsing as -<flag><value> first (e.g., -p8080)
-      const firstKey = findKey(def, arg[1]!);
-      if (firstKey && def[firstKey]!.type !== "boolean") {
-        // -p8080 → flag="p", value="8080"
-        result[firstKey] = coerce(arg.slice(2), def[firstKey]!.type);
+      const firstKey = keyMap.get(arg[1]!);
+      if (firstKey) {
+        const opt = def[firstKey]!;
+        if (opt.type !== "boolean") {
+          // -p8080 or -p 8080 → flag="p", value="8080"
+          if (arg.length > 2) {
+            result[firstKey] = coerce(arg.slice(2), opt.type);
+          } else {
+            i++;
+            if (i >= argv.length) {
+              errors.push(`Missing value for -${arg[1]}`);
+              continue;
+            }
+            result[firstKey] = coerce(argv[i]!, opt.type);
+          }
+          } else {
+          // Grouped flags: check type PER character
+          const chars = arg.slice(1);
+          let valueKey: string | null = null;
+          let valueOpt: ArgOption | null = null;
+          let valuePart = "";
+          for (let j = 0; j < chars.length; j++) {
+            const ch = chars[j]!;
+            const chKey = keyMap.get(ch);
+            if (!chKey) {
+              errors.push(`Unknown flag: -${ch}`);
+              continue;
+            }
+            const chOpt = def[chKey]!;
+            if (chOpt.type !== "boolean" && !valueKey) {
+              valueKey = chKey;
+              valueOpt = chOpt;
+              valuePart = chars.slice(j + 1);
+              break;
+            }
+            result[chKey] = true;
+          }
+          if (valueKey && valueOpt) {
+            if (valuePart === "" && valueOpt.type !== "boolean") {
+              if (i + 1 >= argv.length) {
+                errors.push(`Missing value for -${valueKey}`);
+                continue;
+              }
+              if (!/^-\d+(\.\d+)?$/.test(argv[i + 1]!) && argv[i + 1]!.startsWith("-")) {
+                errors.push(`Missing value for -${valueKey}`);
+                continue;
+              }
+              i++;
+              valuePart = argv[i]!;
+            }
+            result[valueKey] = coerce(valuePart, valueOpt.type);
+          }
+        }
       } else {
-        // Grouped booleans: -abc → -a -b -c
+        // Unknown grouped flag — report each char
         for (let j = 1; j < arg.length; j++) {
-          const subKey = findKey(def, arg[j]!);
-          if (subKey) result[subKey] = true;
+          errors.push(`Unknown flag: -${arg[j]}`);
         }
       }
     } else {
+      // Positional — includes negative numbers like -1, -2.5
       (result._ as string[]).push(arg);
     }
 
